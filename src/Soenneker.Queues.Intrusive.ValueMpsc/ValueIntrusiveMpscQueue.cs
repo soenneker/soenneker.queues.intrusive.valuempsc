@@ -86,6 +86,21 @@ public struct ValueIntrusiveMpscQueue<TNode> where TNode : class, IIntrusiveNode
     }
 
     /// <summary>
+    /// Publishes a batch in span order with one atomic tail exchange. Concurrent producers
+    /// cannot interleave nodes within this batch. An empty span has no effect.
+    /// </summary>
+    /// <param name="nodes">Distinct, non-null nodes exclusively owned by the caller.
+    /// Keep the span stable until this method returns. Queue-owned nodes are forbidden.</param>
+    public void EnqueueRange(ReadOnlySpan<TNode> nodes)
+    {
+        if (_state.Tail is null)
+            ThrowNotInitialized();
+
+        if (!nodes.IsEmpty)
+            BatchPublisher<TNode>.Publish(ref _state.Tail, nodes);
+    }
+
+    /// <summary>
     /// Attempts to dequeue a node without spinning.
     /// </summary>
     /// <param name="node">The dequeued node when successful.</param>
@@ -164,25 +179,20 @@ public struct ValueIntrusiveMpscQueue<TNode> where TNode : class, IIntrusiveNode
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool TryDequeueSpinSlow(TNode head, out TNode node, int maxSpins)
     {
-        if (ReferenceEquals(head, Volatile.Read(ref _state.Tail)))
+        if (maxSpins <= 0 || ReferenceEquals(head, Volatile.Read(ref _state.Tail)))
         {
             node = null!;
             return false;
         }
 
-        if (maxSpins <= 0)
-        {
-            node = null!;
-            return false;
-        }
-
+        ref TNode? link = ref head.Next;
         TNode? next = null;
         var spinner = new SpinWait();
 
         for (var i = 0; i < maxSpins; i++)
         {
             spinner.SpinOnce();
-            next = Volatile.Read(ref head.Next);
+            next = Volatile.Read(ref link);
 
             if (next is not null)
                 break;
@@ -234,13 +244,14 @@ public struct ValueIntrusiveMpscQueue<TNode> where TNode : class, IIntrusiveNode
             return false;
         }
 
+        ref TNode? link = ref head.Next;
         TNode? next;
         var spinner = new SpinWait();
 
         do
         {
             spinner.SpinOnce();
-            next = Volatile.Read(ref head.Next);
+            next = Volatile.Read(ref link);
         }
         while (next is null);
 
@@ -315,7 +326,8 @@ public struct ValueIntrusiveMpscQueue<TNode> where TNode : class, IIntrusiveNode
         if (head is null)
             ThrowNotInitialized();
 
-        return Volatile.Read(ref head!.Next) is null
-            && ReferenceEquals(head, Volatile.Read(ref _state.Tail));
+        // The current head cannot be re-enqueued. The tail leaves it before
+        // publication and cannot return while this consumer owns the head.
+        return ReferenceEquals(head, Volatile.Read(ref _state.Tail));
     }
 }

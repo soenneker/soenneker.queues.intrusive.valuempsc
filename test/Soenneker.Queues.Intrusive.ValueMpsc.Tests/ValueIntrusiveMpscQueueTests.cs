@@ -31,6 +31,29 @@ public sealed class ValueIntrusiveMpscQueueTests : UnitTest
     }
 
     [Test]
+    public async ValueTask Range_validates_before_linking_and_preserves_the_moving_head(CancellationToken cancellationToken)
+    {
+        var stub = new TestNode();
+        var queue = new ValueIntrusiveMpscQueue<TestNode>(stub);
+        var first = new TestNode();
+        var last = new TestNode();
+        last.Next = first;
+        queue.EnqueueRange([]);
+        Assert.ThrowsExactly<ArgumentNullException>("nodes", () => queue.EnqueueRange([first, last, null!]));
+        await Assert.That(first.Next).IsNull();
+        await Assert.That(queue.IsEmpty()).IsTrue();
+
+        queue.EnqueueRange([first, last]);
+        bool gotFirst = queue.TryDequeue(out TestNode a);
+        bool gotLast = queue.TryDequeue(out TestNode b);
+        await Assert.That(gotFirst && gotLast).IsTrue();
+        await Assert.That(a).IsSameReferenceAs(first);
+        await Assert.That(b).IsSameReferenceAs(last);
+        await Assert.That(queue.Head).IsSameReferenceAs(last);
+        await Assert.That(queue.IsEmpty()).IsTrue();
+    }
+
+    [Test]
     public void Constructor_rejects_null_stub()
     {
         Assert.ThrowsExactly<ArgumentNullException>("stub", () => new ValueIntrusiveMpscQueue<TestNode>(null!));

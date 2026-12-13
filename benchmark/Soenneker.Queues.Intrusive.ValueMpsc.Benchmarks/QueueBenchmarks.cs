@@ -58,5 +58,29 @@ public class QueueBenchmarks
         }
     }
 
+    [Benchmark]
+    public void ReclaimingRangeRoundTrip()
+    {
+        _reclaiming.EnqueueRange(_reclaimingNodes);
+        for (int i = 0; i < BatchSize; i++)
+        {
+            if (!_reclaiming.TryDequeueSpinUntilLinked(out _))
+                throw new InvalidOperationException("Missing node.");
+        }
+    }
+
+    [Benchmark]
+    public void MovingRangeRoundTrip()
+    {
+        _moving.EnqueueRange(_movingNodes);
+        for (int i = 0; i < BatchSize; i++)
+        {
+            Node released = _moving.Head;
+            if (!_moving.TryDequeueSpinUntilLinked(out _))
+                throw new InvalidOperationException("Missing node.");
+            _movingNodes[i] = released;
+        }
+    }
+
     public sealed class Node : IntrusiveNode<Node>;
 }

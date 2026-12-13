@@ -163,6 +163,62 @@ public sealed class ReclaimingQueueRaceTests
         await Assert.That(queue.IsEmpty()).IsTrue();
     }
 
+    [Test]
+    public async ValueTask Concurrent_batches_stay_contiguous_and_release_the_stub_link(CancellationToken cancellationToken)
+    {
+        var stub = new ReusableNode(-1);
+        var queue = new ValueIntrusiveMpscReclaimingQueue<ReusableNode>(stub);
+        const int batches = 512;
+        Parallel.For(0, batches, id =>
+        {
+            ReusableNode[] nodes = [new(id), new(id) { Sequence = 1 }, new(id) { Sequence = 2 }];
+            queue.EnqueueRange(nodes);
+        });
+
+        var seen = new bool[batches];
+        for (int i = 0; i < batches; i++)
+        {
+            if (!queue.TryDequeue(out ReusableNode first) || first.Sequence != 0 || seen[first.Producer])
+                throw new InvalidOperationException("Missing or duplicate batch.");
+            seen[first.Producer] = true;
+            for (int j = 1; j <= 2; j++)
+            {
+                if (!queue.TryDequeue(out ReusableNode next) || next.Producer != first.Producer || next.Sequence != j)
+                    throw new InvalidOperationException("Interleaved batch.");
+            }
+            if (stub.Next is not null)
+                throw new InvalidOperationException("Stub retained a reclaimed node.");
+        }
+
+        await Assert.That(queue.IsEmpty()).IsTrue();
+    }
+
+    [Test]
+    public async ValueTask Exchanged_batch_is_nonempty_before_the_first_link_is_visible(CancellationToken cancellationToken)
+    {
+        var movingStub = new HookNode();
+        var moving = new ValueIntrusiveMpscQueue<HookNode>(movingStub);
+        var reclaimingStub = new HookNode();
+        var reclaiming = new ValueIntrusiveMpscReclaimingQueue<HookNode>(reclaimingStub);
+        bool movingGap = false, reclaimingGap = false;
+        movingStub.OnNext = () => movingGap = !moving.IsEmpty() && !moving.TryDequeue(out _);
+        reclaimingStub.OnNext = () => reclaimingGap = !reclaiming.IsEmpty() && !reclaiming.TryDequeue(out _);
+
+        moving.EnqueueRange([new HookNode(), new HookNode()]);
+        reclaiming.EnqueueRange([new HookNode(), new HookNode()]);
+
+        await Assert.That(movingGap).IsTrue();
+        await Assert.That(reclaimingGap).IsTrue();
+        for (int i = 0; i < 2; i++)
+        {
+            bool moved = moving.TryDequeueSpinUntilLinked(out _);
+            bool reclaimed = reclaiming.TryDequeueSpinUntilLinked(out _);
+            await Assert.That(moved && reclaimed).IsTrue();
+        }
+        await Assert.That(moving.IsEmpty()).IsTrue();
+        await Assert.That(reclaiming.IsEmpty()).IsTrue();
+    }
+
     private sealed class ReusableNode(int producer) : IntrusiveNode<ReusableNode>
     {
         internal int Producer { get; } = producer;

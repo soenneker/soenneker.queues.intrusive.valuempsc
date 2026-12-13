@@ -55,15 +55,24 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
         if (_state.Tail is null)
             ThrowNotInitialized();
 
-        EnqueueCore(node);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void EnqueueCore(TNode node)
-    {
         node.Next = null;
         TNode previous = Unsafe.As<TNode>(Interlocked.Exchange(ref _state.Tail, node))!;
         Volatile.Write(ref previous.Next, node);
+    }
+
+    /// <summary>
+    /// Publishes a batch in span order with one atomic tail exchange. Concurrent producers
+    /// cannot interleave nodes within this batch. An empty span has no effect.
+    /// </summary>
+    /// <param name="nodes">Distinct, non-null nodes exclusively owned by the caller.
+    /// Keep the span stable until this method returns. Queue-owned nodes are forbidden.</param>
+    public void EnqueueRange(ReadOnlySpan<TNode> nodes)
+    {
+        if (_state.Tail is null)
+            ThrowNotInitialized();
+
+        if (!nodes.IsEmpty)
+            BatchPublisher<TNode>.Publish(ref _state.Tail, nodes);
     }
 
     /// <summary>
@@ -89,9 +98,11 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
     private bool TryDequeueCore(TNode stub, out TNode node)
     {
         TNode head = Unsafe.As<TNode>(_state.Head)!;
-        TNode? next = Volatile.Read(ref head.Next);
+        ref TNode? link = ref head.Next;
+        TNode? next = Volatile.Read(ref link);
+        bool atStub = ReferenceEquals(head, stub);
 
-        if (ReferenceEquals(head, stub))
+        if (atStub)
         {
             if (next is null)
             {
@@ -101,6 +112,11 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
 
             head = next;
             next = Volatile.Read(ref head.Next);
+
+            // Once the head advances, the permanent stub must not retain a
+            // reclaimed node (or its entire chain) until the queue empties.
+            if (next is not null)
+                link = null;
         }
 
         if (next is not null)
@@ -112,7 +128,8 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
 
         if (!ReferenceEquals(head, Volatile.Read(ref _state.Tail)))
         {
-            _state.Head = head;
+            // A producer owns head.Next. Keep the current head until it links.
+            // In particular, do not advance past a still-linked stub here.
             node = null!;
             return false;
         }
@@ -124,7 +141,8 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
         stub.Next = null;
         if (ReferenceEquals(Interlocked.CompareExchange(ref _state.Tail, stub, head), head))
         {
-            _state.Head = stub;
+            if (!atStub)
+                _state.Head = stub;
             node = head;
             return true;
         }
@@ -160,7 +178,10 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
         if (TryDequeueCore(stub!, out node))
             return true;
 
-        return TryDequeueSpinUntilLinkedSlow(stub!, out node);
+        // Only this consumer can restore a non-stub tail to the stub.
+        // Once a producer has exchanged it, a link is guaranteed to follow.
+        return !ReferenceEquals(stub, Volatile.Read(ref _state.Tail)) &&
+               TryDequeueSpinUntilLinkedSlow(stub!, out node);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -168,16 +189,10 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
     {
         var spinner = new SpinWait();
 
-        while (!IsEmptyCore(stub))
-        {
+        while (!TryDequeueCore(stub, out node))
             spinner.SpinOnce();
 
-            if (TryDequeueCore(stub, out node))
-                return true;
-        }
-
-        node = null!;
-        return false;
+        return true;
     }
 
     /// <summary>
@@ -191,14 +206,8 @@ public struct ValueIntrusiveMpscReclaimingQueue<TNode> where TNode : class, IInt
         if (stub is null)
             ThrowNotInitialized();
 
-        return IsEmptyCore(stub!);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool IsEmptyCore(TNode stub)
-    {
-        TNode head = Unsafe.As<TNode>(_state.Head)!;
-        return ReferenceEquals(head, stub) && Volatile.Read(ref head.Next) is null &&
-               ReferenceEquals(head, Volatile.Read(ref _state.Tail));
+        // Only the last-node CAS restores the stub. Avoid touching the shared
+        // tail while the consumer already has a non-stub head.
+        return ReferenceEquals(_state.Head, stub) && ReferenceEquals(Volatile.Read(ref _state.Tail), stub);
     }
 }
