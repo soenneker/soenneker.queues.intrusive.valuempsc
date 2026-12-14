@@ -46,6 +46,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Queues.Intrusive.Abstractions" Version="11.0.38" />
+        <PackageReference Include="Soenneker.Queues.Intrusive.Abstractions" Version="11.0.39" />
     </ItemGroup>
 </Project>
